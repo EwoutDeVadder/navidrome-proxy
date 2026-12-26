@@ -74,3 +74,11 @@ Build like any other container `docker compose up -d --build`.
 - Soulseek is a sharing network; consider sharing files in slskd. Only download what you are allowed to.
 
 Logs: `docker compose logs -f navidrome-proxy`
+
+## Might add in the future if requested
+
+- A way to choose which profiles can or can't request songs
+
+## Notice
+
+Made with the help of AI tools such as Claude and ChatGPT.

@@ -12,6 +12,7 @@ import java.net.URI;
 import java.net.URLDecoder;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -19,6 +20,7 @@ import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /** Receives requests from music apps and forwards them to Navidrome. */
 public class NavidromeProxy {
@@ -67,6 +69,14 @@ public class NavidromeProxy {
                 Map<String, String> params = params(exchange.getRequestURI(), body);
                 String term = params.getOrDefault("query", "");
 
+                // Never act on a suggestion for someone Navidrome doesn't accept
+                if (mentionsSuggestion(exchange, body) && !isLoggedIn(exchange, body)) {
+                    sendBack(exchange, navidrome.forward(exchange.getRequestMethod(),
+                            pathAndQuery(exchange.getRequestURI()),
+                            forwardableHeaders(exchange.getRequestHeaders()), body));
+                    return; // unchanged, so Navidrome rejects it itself
+                }
+
                 if (answeredForSuggestion(exchange, body, params)) return;
 
                 if (wantsSuggestions(exchange.getRequestURI(), params, term)) {
@@ -97,6 +107,38 @@ public class NavidromeProxy {
         String id = params.getOrDefault("id", "");
         return uri.getPath().matches("/rest/" + method + "(\\.view)?")
                 && suggestions.lookUp(id) != null && downloader.knownId(id) == null;
+    }
+
+    private static boolean mentionsSuggestion(HttpExchange exchange, byte[] body) {
+        String request = pathAndQuery(exchange.getRequestURI())
+                + "&" + new String(body, StandardCharsets.UTF_8);
+        return SUGGESTED_ID.matcher(request).find() || request.startsWith("/api/album/slskd-album-");
+    }
+
+    /** Asks Navidrome, using only the caller's own login. */
+    private boolean isLoggedIn(HttpExchange exchange, byte[] body)
+            throws IOException, InterruptedException {
+        Map<String, List<String>> headers = forwardableHeaders(exchange.getRequestHeaders());
+        headers.keySet().removeIf(name -> name.equalsIgnoreCase("content-type")
+                || name.equalsIgnoreCase("accept-encoding") || name.equalsIgnoreCase("range"));
+
+        boolean nativeApi = exchange.getRequestURI().getPath().startsWith("/api/");
+        String check = "/api/song?_start=0&_end=1"; // Feishin: the login is in a header
+        if (!nativeApi) {
+            String login = (exchange.getRequestURI().getRawQuery() + "&"
+                    + new String(body, StandardCharsets.UTF_8));
+            login = Arrays.stream(login.split("&"))
+                    .filter(param -> param.matches("(u|p|t|s|v|c|apiKey|jwt)=.*"))
+                    .collect(Collectors.joining("&"));
+            check = "/rest/ping.view?f=json&" + login;
+        }
+
+        HttpResponse<InputStream> response = navidrome.forward("GET", check, headers, new byte[0]);
+        try (InputStream in = response.body()) {
+            if (response.statusCode() != 200) return false;
+            return nativeApi || Request.JSON.readTree(in)
+                    .path("subsonic-response").path("status").asText().equals("ok");
+        }
     }
 
     /** Feishin also asks about suggestions in ways Navidrome answers with "data not found". */
