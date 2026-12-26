@@ -1,13 +1,29 @@
 package NavidromeProxy;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.Node;
+import org.w3c.dom.NodeList;
+import org.xml.sax.SAXException;
+
+import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.parsers.ParserConfigurationException;
+import javax.xml.transform.TransformerException;
+import javax.xml.transform.TransformerFactory;
+import javax.xml.transform.dom.DOMSource;
+import javax.xml.transform.stream.StreamResult;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
@@ -16,320 +32,299 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.FutureTask;
 
+/** Adds songs found on Soulseek (through slskd) to Navidrome's search3 answer. */
 public class SongSuggestions {
-    private static final ObjectMapper JSON = new ObjectMapper();
-    private static final int MAX_SUGGESTIONS = 5;
-    private static final long CACHE_MILLIS = 30_000L;
-    private static final int MAX_CACHE_ENTRIES = 256;
+    private static final int MAX_SUGGESTIONS = 15;
+    private static final long TYPING_PAUSE_MILLIS = 700;
+    private static final long CACHE_MILLIS = 10 * 60 * 1000;
 
     private final Request slskd;
-    private final Map<String, CacheEntry> cache = new ConcurrentHashMap<>();
+    private final Map<String, Search> cache = new ConcurrentHashMap<>();
     private final Map<String, Song> suggested = new ConcurrentHashMap<>();
+    private final ExecutorService workers = Executors.newCachedThreadPool();
+    private volatile String latestTerm = "";
 
-    public record Song(
-            String artist,
-            String title,
-            String album,
-            String username,
-            String filename,
-            long size,
-            int bitRate,
-            int duration,
-            String suffix
-    ) {}
+    public record Song(String artist, String title, String album, String username,
+                       String filename, long size, int bitRate, int duration,
+                       String suffix, boolean freeSlot, int queue) {}
 
-    private record Candidate(
-            String username,
-            String filename,
-            long size,
-            boolean freeSlot,
-            boolean flac,
-            int bitRate,
-            int queue,
-            String artist,
-            String title,
-            String album,
-            int duration,
-            String suffix
-    ) {}
-
-    private record CacheEntry(long createdAt, List<Candidate> candidates) {}
+    private record Search(long startedAt, FutureTask<List<Song>> result) {}
 
     public SongSuggestions(Request slskd) {
         this.slskd = slskd;
     }
 
-    /** The file behind a generated "slskd-..." ID, or null if unknown. */
+    /** The file behind a "slskd-..." ID, or null if unknown. */
     public Song lookUp(String id) {
         return suggested.get(id);
     }
 
-    public byte[] addTo(byte[] navidromeAnswer, String term)
+    /** Works for search2 and search3, answered in JSON or XML. */
+    public byte[] addTo(byte[] navidromeAnswer, String term, boolean xml)
             throws IOException, InterruptedException {
-        JsonNode root = JSON.readTree(navidromeAnswer);
-        JsonNode response = root.path("subsonic-response").path("searchResult3");
-        if (!(response instanceof ObjectNode result)) {
-            return navidromeAnswer;
-        }
+        return xml ? addToXml(navidromeAnswer, term) : addToJson(navidromeAnswer, term);
+    }
+
+    private byte[] addToJson(byte[] answer, String term) throws IOException, InterruptedException {
+        JsonNode root = Request.JSON.readTree(answer);
+        JsonNode response = root.path("subsonic-response");
+        String key = response.has("searchResult2") ? "searchResult2" : "searchResult3";
+        if (!(response.path(key) instanceof ObjectNode result)) return answer;
 
         ArrayNode songs = result.withArray("song");
         Set<String> seen = new HashSet<>();
-
         for (JsonNode song : songs) {
-            seen.add(normalize(song.path("title").asText()) + "|"
-                    + normalize(song.path("artist").asText()));
+            seen.add(clean(song.path("title").asText() + " " + song.path("artist").asText()));
         }
-
-        int added = 0;
-        for (Candidate candidate : find(term)) {
-            String duplicateKey = normalize(candidate.title()) + "|"
-                    + normalize(candidate.artist());
-            if (!seen.add(duplicateKey)) {
-                continue;
-            }
-
-            String id = "slskd-" + UUID.randomUUID();
-            Song song = new Song(
-                    candidate.artist(),
-                    candidate.title(),
-                    candidate.album(),
-                    candidate.username(),
-                    candidate.filename(),
-                    candidate.size(),
-                    candidate.bitRate(),
-                    candidate.duration(),
-                    candidate.suffix()
-            );
-            suggested.put(id, song);
-
-            String artistId = "slskd-artist-" + Integer.toUnsignedString(
-                    normalize(candidate.artist()).hashCode(), 16);
-            String albumId = "slskd-album-" + Integer.toUnsignedString(
-                    (normalize(candidate.artist()) + "|" + normalize(candidate.album())).hashCode(), 16);
-
-            songs.addObject()
-                    .put("id", id)
-                    .put("parent", id)
-                    .put("title", "[SLSKD] " + candidate.title() + " - " + candidate.artist())
-                    .put("artist", candidate.artist())
-                    .put("artistId", artistId)
-                    .put("album", candidate.album())
-                    .put("albumId", albumId)
-                    .put("duration", candidate.duration())
-                    .put("contentType", contentType(candidate.suffix()))
-                    .put("suffix", candidate.suffix())
-                    .put("size", candidate.size())
-                    .put("bitRate", candidate.bitRate())
-                    .put("path", "slskd/" + id + "." + candidate.suffix())
-                    .put("created", Instant.now().toString())
-                    .put("isDir", false)
-                    .put("isVideo", false)
-                    .put("type", "music");
-
-            if (++added >= MAX_SUGGESTIONS) {
-                break;
-            }
-        }
-
-        return JSON.writeValueAsBytes(root);
+        songs.addAll(newEntries(term, seen));
+        return Request.JSON.writeValueAsBytes(root);
     }
 
-    /**
-     * Runs one slskd search per term during the cache window. This method is
-     * synchronized so simultaneous identical requests do not start duplicate
-     * searches.
-     */
-    private synchronized List<Candidate> find(String term)
+    private byte[] addToXml(byte[] answer, String term) throws IOException, InterruptedException {
+        try {
+            Document document = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+                    .parse(new ByteArrayInputStream(answer));
+            Node result = document.getElementsByTagName("searchResult3").item(0);
+            if (result == null) result = document.getElementsByTagName("searchResult2").item(0);
+            if (result == null) return answer;
+
+            Set<String> seen = new HashSet<>();
+            NodeList existing = document.getElementsByTagName("song");
+            for (int i = 0; i < existing.getLength(); i++) {
+                Element song = (Element) existing.item(i);
+                seen.add(clean(song.getAttribute("title") + " " + song.getAttribute("artist")));
+            }
+            for (ObjectNode entry : newEntries(term, seen)) {
+                Element song = document.createElementNS(result.getNamespaceURI(), "song");
+                entry.fields().forEachRemaining(field ->
+                        song.setAttribute(field.getKey(), field.getValue().asText()));
+                result.appendChild(song);
+            }
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            TransformerFactory.newInstance().newTransformer()
+                    .transform(new DOMSource(document), new StreamResult(bytes));
+            return bytes.toByteArray();
+        } catch (ParserConfigurationException | SAXException | TransformerException e) {
+            throw new IOException("Could not edit the XML answer", e);
+        }
+    }
+
+    private List<ObjectNode> newEntries(String term, Set<String> seen)
             throws IOException, InterruptedException {
-        String key = normalize(term);
-        CacheEntry cached = cache.get(key);
-        long now = System.currentTimeMillis();
-
-        if (cached != null && now - cached.createdAt() < CACHE_MILLIS) {
-            return cached.candidates();
+        List<ObjectNode> entries = new ArrayList<>();
+        for (Song song : find(term)) {
+            if (entries.size() == MAX_SUGGESTIONS) break;
+            if (seen.add(clean(song.title() + " " + song.artist()))) entries.add(entry(song));
         }
-
-        JsonNode created = call(slskd.postJson(
-                "/api/v0/searches",
-                JSON.writeValueAsString(Map.of("searchText", term))
-        ));
-
-        String searchId = created.path("id").asText("");
-        if (searchId.isBlank()) {
-            throw new IOException("slskd did not return a search ID: " + created);
-        }
-
-        String searchPath = "/api/v0/searches/" + searchId;
-        boolean complete = false;
-
-        // slskd searches are asynchronous. Stop waiting after about 30 seconds.
-        for (int attempt = 0; attempt < 5; attempt++) {
-            JsonNode status = call(slskd.get(searchPath, Map.of()));
-            if (status.path("isComplete").asBoolean(false)) {
-                complete = true;
-                break;
-            }
-            Thread.sleep(1_000L);
-        }
-
-        if (!complete) {
-            // Fetch whatever responses have arrived rather than blocking forever.
-            System.out.println("slskd search timed out; using available responses for: " + term);
-        }
-
-        JsonNode responses = call(slskd.get(searchPath + "/responses", Map.of()));
-        List<Candidate> candidates = extractCandidates(responses, term);
-
-        cache.put(key, new CacheEntry(now, List.copyOf(candidates)));
-        if (cache.size() > MAX_CACHE_ENTRIES) {
-            cache.entrySet().removeIf(entry ->
-                    now - entry.getValue().createdAt() >= CACHE_MILLIS);
-            if (cache.size() > MAX_CACHE_ENTRIES) {
-                cache.clear();
-            }
-        }
-
-        return candidates;
+        System.out.println("Added " + entries.size() + " slskd suggestions for: " + term);
+        return entries;
     }
 
-    private static List<Candidate> extractCandidates(JsonNode responses, String searchTerm) {
-        List<Candidate> candidates = new ArrayList<>();
+    /** The song as a Subsonic client expects it. */
+    public ObjectNode entry(Song song) {
+        // The same file always gets the same ID, also in later searches
+        String file = song.username() + "|" + song.filename() + "|" + song.size();
+        String id = "slskd-" + UUID.nameUUIDFromBytes(file.getBytes(StandardCharsets.UTF_8));
+        suggested.put(id, song);
 
-        if (!responses.isArray()) {
-            return candidates;
+        return Request.JSON.createObjectNode()
+                .put("id", id)
+                .put("parent", id)
+                .put("title", "[SLSKD] " + song.title() + " - " + song.artist())
+                .put("artist", song.artist())
+                .put("artistId", "slskd-artist-" + Integer.toHexString(clean(song.artist()).hashCode()))
+                .put("album", song.album())
+                .put("albumId", "slskd-album-" + Integer.toHexString(clean(song.album()).hashCode()))
+                .put("duration", song.duration())
+                .put("contentType", contentType(song.suffix()))
+                .put("suffix", song.suffix())
+                .put("size", song.size())
+                .put("bitRate", song.bitRate())
+                .put("path", "slskd/" + id + "." + song.suffix())
+                .put("created", Instant.now().toString())
+                .put("isDir", false)
+                .put("isVideo", false)
+                .put("type", "music");
+    }
+
+    /** A suggestion in the format of Navidrome's /api/song. */
+    public ObjectNode nativeSong(String id) {
+        Song song = suggested.get(id);
+        ObjectNode node = entry(song);
+        String artistId = node.path("artistId").asText();
+        node.put("title", "[SLSKD] " + song.title())
+                .put("albumArtist", song.artist())
+                .put("albumArtistId", artistId)
+                .put("createdAt", node.path("created").asText())
+                .put("updatedAt", node.path("created").asText());
+        addNativeDefaults(node);
+        return node;
+    }
+
+    /** A made-up album in the format of Navidrome's /api/album, or null if unknown. */
+    public ObjectNode nativeAlbum(String albumId) {
+        for (Song song : suggested.values()) {
+            ObjectNode node = entry(song);
+            if (!albumId.equals(node.path("albumId").asText())) continue;
+
+            String now = node.path("created").asText();
+            ObjectNode album = Request.JSON.createObjectNode()
+                    .put("id", albumId)
+                    .put("name", song.album())
+                    .put("artist", song.artist())
+                    .put("artistId", node.path("artistId").asText())
+                    .put("albumArtist", song.artist())
+                    .put("albumArtistId", node.path("artistId").asText())
+                    .put("songCount", 1)
+                    .put("duration", song.duration())
+                    .put("size", song.size())
+                    .put("createdAt", now)
+                    .put("updatedAt", now);
+            addNativeDefaults(album);
+            return album;
         }
+        return null;
+    }
+
+    private static void addNativeDefaults(ObjectNode node) {
+        node.putArray("genres");
+        node.putObject("participants");
+        node.putObject("tags");
+        node.put("playCount", 0).put("rating", 0).put("starred", false)
+                .put("compilation", false).put("year", 0);
+    }
+
+    /** Waits for typing to stop. Identical requests share one search. */
+    private List<Song> find(String term) throws IOException, InterruptedException {
+        String key = clean(term);
+        if (key.isEmpty()) return List.of();
+
+        latestTerm = key;
+        Thread.sleep(TYPING_PAUSE_MILLIS);
+        if (!key.equals(latestTerm)) return List.of(); // the user typed on
+
+        long now = System.currentTimeMillis();
+        cache.values().removeIf(search -> now - search.startedAt() > CACHE_MILLIS);
+        Search search = cache.computeIfAbsent(key,
+                k -> new Search(now, new FutureTask<>(() -> searchSlskd(term))));
+        workers.execute(search.result()); // does nothing if it already started
+
+        try {
+            // Apps give up on slow requests (Resonus after 15 seconds)
+            List<Song> found = search.result().get(11, TimeUnit.SECONDS);
+            if (found.isEmpty()) cache.remove(key, search);
+            return found;
+        } catch (TimeoutException e) {
+            System.out.println("slskd is still searching, search again for: " + term);
+            return List.of();
+        } catch (ExecutionException e) {
+            cache.remove(key, search);
+            throw new IOException("slskd search failed", e.getCause());
+        }
+    }
+
+    private List<Song> searchSlskd(String term) throws IOException, InterruptedException {
+        // In Soulseek a leading "-" excludes a word, so drop "artist - title" dashes
+        String path = "/api/v0/searches/" + startSearch(term.replaceAll("(^|\\s)-+", " ").trim());
+
+        // Results only become available once the search has finished
+        if (!finished(path, 8)) {
+            slskd.put(path); // stop it, which keeps what was found so far
+            finished(path, 2);
+        }
+        return rank(slskd.getJson(path + "/responses", Map.of()), term);
+    }
+
+    private synchronized String startSearch(String text) throws IOException, InterruptedException {
+        return slskd.postJson("/api/v0/searches",
+                        Map.of("searchText", text, "searchTimeout", 5000, "responseLimit", 100))
+                .path("id").asText();
+    }
+
+    private boolean finished(String path, int seconds) throws IOException, InterruptedException {
+        for (int i = 0; i < seconds * 2; i++) {
+            if (slskd.getJson(path, Map.of()).path("isComplete").asBoolean()) return true;
+            Thread.sleep(500);
+        }
+        return false;
+    }
+
+    /** Best matches first: words in artist/title, then free slot, FLAC, bit rate, queue. */
+    private static List<Song> rank(JsonNode responses, String term) {
+        List<String> words = Arrays.asList(clean(term).split(" "));
+        List<Song> songs = new ArrayList<>();
 
         for (JsonNode response : responses) {
-            String username = response.path("username").asText("");
-            if (username.isBlank()) {
-                continue;
-            }
-
             for (JsonNode file : response.path("files")) {
-                String filename = file.path("filename").asText("");
-                if (filename.isBlank()) {
-                    continue;
-                }
+                String filename = file.path("filename").asText();
+                String suffix = filename.substring(filename.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
+                int bitRate = file.path("bitRate").asInt();
+                boolean lossy = Set.of("mp3", "m4a", "ogg", "opus").contains(suffix);
+                boolean goodQuality = suffix.equals("flac") || lossy && (bitRate == 0 || bitRate >= 192);
 
-                String normalizedPath = filename.replace('\\', '/');
-                String basename = normalizedPath.substring(normalizedPath.lastIndexOf('/') + 1);
-                int dot = basename.lastIndexOf('.');
-                if (dot <= 0 || dot == basename.length() - 1) {
-                    continue;
-                }
-
-                String suffix = basename.substring(dot + 1).toLowerCase(Locale.ROOT);
-                boolean flac = suffix.equals("flac");
-                int bitRate = file.path("bitRate").asInt(0);
-                boolean goodMp3 = suffix.equals("mp3") && bitRate >= 320;
-
-                // Retain the quality filter from the previous implementation.
-                if (!flac && !goodMp3) {
-                    continue;
-                }
-
-                long size = file.path("size").asLong(0);
-                if (size <= 0) {
-                    continue;
-                }
-
-                ParsedName parsed = parseName(normalizedPath);
-                if (parsed.title().isBlank()) {
-                    continue;
-                }
-
-                // Require at least one meaningful search token in the path/title.
-                String searchable = normalizedPath.toLowerCase(Locale.ROOT);
-                List<String> searchWords = words(searchTerm);
-                if (!searchWords.isEmpty()
-                        && searchWords.stream().noneMatch(searchable::contains)) {
-                    continue;
-                }
-
-                candidates.add(new Candidate(
-                        username,
-                        filename,
-                        size,
-                        response.path("hasFreeUploadSlot").asBoolean(false),
-                        flac,
-                        bitRate,
-                        response.path("queueLength").asInt(Integer.MAX_VALUE),
-                        parsed.artist(),
-                        parsed.title(),
-                        parsed.album(),
-                        file.path("length").asInt(0),
-                        suffix
-                ));
+                // Every word must appear somewhere in folder or file name
+                if (!goodQuality || !words.stream().allMatch(clean(filename)::contains)) continue;
+                songs.add(parse(response, file, suffix));
             }
         }
 
-        candidates.sort(Comparator
-                .comparing(Candidate::freeSlot).reversed()
-                .thenComparing(Candidate::flac, Comparator.reverseOrder())
-                .thenComparingInt(Candidate::queue));
-
-        return candidates;
+        Comparator<Song> order = Comparator
+                .<Song>comparingLong(song -> {
+                    String name = clean(song.artist() + " " + song.title());
+                    return -words.stream().filter(name::contains).count();
+                })
+                .thenComparing(song -> !song.freeSlot())
+                .thenComparing(song -> !song.suffix().equals("flac"))
+                .thenComparingInt(song -> -song.bitRate())
+                .thenComparingInt(Song::queue);
+        songs.sort(order);
+        return songs;
     }
 
-    /**
-     * Filename parsing is necessarily heuristic: Soulseek results are file
-     * paths, not guaranteed structured artist/title metadata.
-     */
-    private static ParsedName parseName(String path) {
-        String[] parts = path.split("/");
-        String basename = parts[parts.length - 1];
-        int dot = basename.lastIndexOf('.');
-        String stem = dot > 0 ? basename.substring(0, dot) : basename;
-        stem = stem.replaceFirst("(?i)^\\s*\\d{1,3}\\s*[-._ ]+\\s*", "").trim();
-
-        String artist = "Unknown";
-        String title = stem;
-
-        int separator = stem.indexOf(" - ");
-        if (separator > 0 && separator < stem.length() - 3) {
-            artist = stem.substring(0, separator).trim();
-            title = stem.substring(separator + 3).trim();
-        } else if (parts.length >= 2) {
-            // Fallback: use the immediate parent directory as the artist guess.
-            artist = parts[parts.length - 2].trim();
-        }
+    /** Guesses the tags from paths such as Artist\Album\01 - Title.flac. */
+    private static Song parse(JsonNode response, JsonNode file, String suffix) {
+        String filename = file.path("filename").asText();
+        String[] parts = filename.split("[\\\\/]");
+        String name = parts[parts.length - 1];
+        String stem = name.substring(0, Math.max(name.lastIndexOf('.'), 0))
+                .replaceFirst("^((\\d{1,2}-)?\\d{1,3}\\s*[-._)]\\s*|\\d{2}\\s+)", "");
+        List<String> segments = Arrays.stream(stem.split(" - "))
+                .filter(segment -> !segment.matches("\\s*\\d+\\s*"))
+                .toList();
 
         String album = parts.length >= 2 ? parts[parts.length - 2] : "Unknown";
-        if (album.isBlank()) album = "Unknown";
-        if (artist.isBlank()) artist = "Unknown";
+        String artist = parts.length >= 3 ? parts[parts.length - 3] : album;
+        if (segments.size() > 1) artist = segments.get(0);
+        String title = segments.isEmpty() ? stem : segments.get(segments.size() - 1);
 
-        return new ParsedName(artist, title, album);
+        return new Song(artist.trim(), title.trim(), album.trim(),
+                response.path("username").asText(), filename, file.path("size").asLong(),
+                file.path("bitRate").asInt(), file.path("length").asInt(), suffix,
+                response.path("hasFreeUploadSlot").asBoolean(), response.path("queueLength").asInt());
     }
 
-    private record ParsedName(String artist, String title, String album) {}
-
-    private static List<String> words(String text) {
-        List<String> result = new ArrayList<>();
-        for (String word : text.toLowerCase(Locale.ROOT).split("[^\\p{L}\\p{N}]+")) {
-            if (word.length() > 1) result.add(word);
-        }
-        return result;
-    }
-
-    private static String normalize(String text) {
-        return text == null ? "" : text.toLowerCase(Locale.ROOT).trim();
+    /** Lower case, without accents or punctuation. */
+    private static String clean(String text) {
+        return Normalizer.normalize(text, Normalizer.Form.NFD)
+                .replaceAll("\\p{M}", "")
+                .toLowerCase(Locale.ROOT)
+                .replaceAll("[^\\p{L}\\p{N}]+", " ")
+                .trim();
     }
 
     private static String contentType(String suffix) {
-        return switch (suffix.toLowerCase(Locale.ROOT)) {
+        return switch (suffix) {
             case "flac" -> "audio/flac";
             case "mp3" -> "audio/mpeg";
-            default -> "application/octet-stream";
+            case "m4a" -> "audio/mp4";
+            default -> "audio/ogg";
         };
-    }
-
-    private static JsonNode call(java.net.http.HttpResponse<String> response)
-            throws IOException {
-        if (response.statusCode() / 100 != 2) {
-            throw new IOException("slskd answered " + response.statusCode()
-                    + ": " + response.body());
-        }
-        return response.body().isBlank() ? JSON.nullNode() : JSON.readTree(response.body());
     }
 }

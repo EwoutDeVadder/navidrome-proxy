@@ -1,57 +1,56 @@
 package NavidromeProxy;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URLDecoder;
-import java.net.URLEncoder;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Receives requests from music apps and forwards them to Navidrome. */
 public class NavidromeProxy {
-    private static final ObjectMapper JSON = new ObjectMapper();
-    private static final int SCAN_TIMEOUT_SECONDS = 300;
-
     /** Headers that belong to one connection and must not be passed on. */
     private static final Set<String> SKIPPED_HEADERS = Set.of(
             "connection", "content-length", "expect", "host", "upgrade",
-            "transfer-encoding", "keep-alive", "te", "trailer"
-    );
+            "transfer-encoding", "keep-alive", "te", "trailer");
+
+    private static final Pattern SUGGESTED_ID =
+            Pattern.compile("slskd-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}");
+
+    /** Actions that only work on a song that is really in the library. */
+    private static final Pattern NEEDS_REAL_SONG = Pattern.compile(
+            "/rest/(stream|download|star|setRating|createPlaylist|updatePlaylist)(\\.view)?"
+                    + "|/api/playlist/[^/]+/tracks");
+
+    /** About one second of silent MP3 (44.1 kHz stereo, 128 kbps). */
+    private static final byte[] SILENT_SECOND = silentMp3(38);
 
     private final Request navidrome;
-    private final Request navidromeAdmin;
-    private final Request slskd;
     private final SongSuggestions suggestions;
     private final Downloader downloader;
-    /** Maps generated slskd IDs to the real Navidrome IDs after indexing. */
-    private final Map<String, String> resolvedSongIds = new ConcurrentHashMap<>();
 
     /**
-     * @param navidrome      normal Navidrome request/account used for library
-     *                       searches and forwarding the music app's requests
-     * @param navidromeAdmin separate Navidrome admin request/account used only
-     *                       for starting and checking library scans
-     * @param slskd          slskd API request
+     * @param navidrome      used for forwarding and for searching the library
+     * @param navidromeAdmin used for starting library scans
+     * @param slskd          the slskd API
      */
     public NavidromeProxy(Request navidrome, Request navidromeAdmin, Request slskd) {
         this.navidrome = navidrome;
-        this.navidromeAdmin = navidromeAdmin;
-        this.slskd = slskd;
         this.suggestions = new SongSuggestions(slskd);
-        this.downloader = new Downloader(slskd);
+        this.downloader = new Downloader(slskd, navidrome, navidromeAdmin);
     }
 
     public void start(int port) throws IOException {
@@ -64,22 +63,26 @@ public class NavidromeProxy {
     private void handle(HttpExchange exchange) {
         try (exchange) {
             try {
-                byte[] body = exchange.getRequestBody().readAllBytes();
+                byte[] body = exchange.getRequestBody().readAllBytes(); // can only be read once
                 Map<String, String> params = params(exchange.getRequestURI(), body);
                 String term = params.getOrDefault("query", "");
 
-                if (isSuggestedSong(exchange.getRequestURI(), params)) {
-                    startDownloadAndStream(exchange, body, params.get("id"));
-                } else if (isSuggestedSongAction(exchange.getRequestURI(), body)) {
-                    forwardSuggestedSongAction(exchange, body);
-                } else if (wantsSuggestions(exchange.getRequestURI(), params, term)) {
+                if (answeredForSuggestion(exchange, body, params)) return;
+
+                if (wantsSuggestions(exchange.getRequestURI(), params, term)) {
                     sendWithSuggestions(exchange, body, term);
+                } else if (isUnfetched("stream", exchange.getRequestURI(), params)) {
+                    streamWhenReady(exchange, body, params.get("id"));
+                } else if (isUnfetched("scrobble", exchange.getRequestURI(), params)) {
+                    sendOk(exchange, params, null); // the silence is not a play
+                } else if (isUnfetched("getSong", exchange.getRequestURI(), params)) {
+                    sendOk(exchange, params, suggestions.entry(suggestions.lookUp(params.get("id"))));
                 } else {
-                    sendBack(exchange, forwardToNavidrome(
-                            exchange, body, forwardableHeaders(exchange.getRequestHeaders())));
+                    forwardWithRealIds(exchange, body);
                 }
             } catch (IOException e) {
-                System.err.println("Proxy error: " + e);
+                System.err.println("Proxy error: " + e
+                        + (e.getCause() == null ? "" : " caused by " + e.getCause()));
                 sendBadGateway(exchange);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -88,297 +91,167 @@ public class NavidromeProxy {
         }
     }
 
-    private static boolean isSuggestedSong(URI uri, Map<String, String> params) {
-        String path = uri.getPath();
-        return (path.startsWith("/rest/stream") || path.startsWith("/rest/download"))
-                && params.getOrDefault("id", "").startsWith("slskd-");
+    /** A call about a suggested song that is not in the library yet. */
+    private boolean isUnfetched(String method, URI uri, Map<String, String> params)
+            throws InterruptedException {
+        String id = params.getOrDefault("id", "");
+        return uri.getPath().matches("/rest/" + method + "(\\.view)?")
+                && suggestions.lookUp(id) != null && downloader.knownId(id) == null;
     }
 
-    /** Downloads the selected file, scans it into Navidrome, then streams its real ID. */
-    private void startDownloadAndStream(HttpExchange exchange, byte[] body, String suggestedId)
+    /** Feishin also asks about suggestions in ways Navidrome answers with "data not found". */
+    private boolean answeredForSuggestion(HttpExchange exchange, byte[] body,
+                                          Map<String, String> params)
             throws IOException, InterruptedException {
-        SongSuggestions.Song song = suggestions.lookUp(suggestedId);
-        if (song == null) {
-            System.out.println("Unknown or expired slskd suggestion ID: " + suggestedId);
-            exchange.sendResponseHeaders(404, -1);
-            return;
-        }
+        String path = exchange.getRequestURI().getPath();
 
-        if (!downloader.downloadAndWait(song.username(), song.filename(), song.size())) {
-            exchange.sendResponseHeaders(504, -1);
-            return;
+        if (path.startsWith("/rest/reportPlayback")) {
+            Matcher id = SUGGESTED_ID.matcher(pathAndQuery(exchange.getRequestURI())
+                    + "&" + new String(body, StandardCharsets.UTF_8));
+            if (!id.find() || downloader.knownId(id.group()) != null) return false;
+            sendOk(exchange, params, null);
+            return true;
         }
+        if (!exchange.getRequestMethod().equals("GET")) return false;
 
-        startLibraryScanAndWait();
-        String realSongId = findSongId(song);
-        if (realSongId == null) {
-            System.err.println("Downloaded file was not found in Navidrome after scanning: "
-                    + song.artist() + " - " + song.title());
-            exchange.sendResponseHeaders(404, -1);
-            return;
-        }
-        else{
-            System.err.println("Downloaded file found ( "+ realSongId +" ): "
-                    + song.artist() + " - " + song.title());
-        }
-        resolvedSongIds.put(suggestedId, realSongId);
-
-        byte[] forwardedBody = replaceFormId(body, realSongId);
-        String forwardedPath = replaceQueryId(exchange.getRequestURI(), realSongId);
-        HttpResponse<InputStream> response = navidrome.forward(
-                exchange.getRequestMethod(),
-                forwardedPath,
-                forwardableHeaders(exchange.getRequestHeaders()),
-                forwardedBody
-        );
-        sendBack(exchange, response);
-    }
-
-    /**
-     * Subsonic actions that refer to song IDs rather than playlist IDs.
-     * updatePlaylist and createPlaylist may contain repeated song ID parameters.
-     */
-    private static Set<String> songIdParameters(URI uri) {
-        String path = uri.getPath();
-        if (path.endsWith("/star.view") || path.endsWith("/star")
-                || path.endsWith("/unstar.view") || path.endsWith("/unstar")) {
-            return Set.of("id");
-        }
-        if (path.endsWith("/updatePlaylist.view") || path.endsWith("/updatePlaylist")) {
-            return Set.of("songIdToAdd");
-        }
-        if (path.endsWith("/createPlaylist.view") || path.endsWith("/createPlaylist")) {
-            return Set.of("songId");
-        }
-        return Set.of();
-    }
-
-    private static boolean isSuggestedSongAction(URI uri, byte[] body) {
-        Set<String> names = songIdParameters(uri);
-        if (names.isEmpty()) {
-            return false;
-        }
-        return containsSuggestedId(uri.getRawQuery(), names)
-                || containsSuggestedId(new String(body, StandardCharsets.UTF_8), names);
-    }
-
-    private static boolean containsSuggestedId(String encodedParams, Set<String> names) {
-        if (encodedParams == null || encodedParams.isBlank()) {
-            return false;
-        }
-        for (String part : encodedParams.split("&")) {
-            String[] pair = part.split("=", 2);
-            String name = URLDecoder.decode(pair[0], StandardCharsets.UTF_8);
-            String value = pair.length == 2
-                    ? URLDecoder.decode(pair[1], StandardCharsets.UTF_8) : "";
-            if (names.contains(name) && value.startsWith("slskd-")) {
-                return true;
+        ObjectNode answer = null;
+        if (path.startsWith("/api/song/")) {
+            String id = path.substring("/api/song/".length());
+            if (suggestions.lookUp(id) != null && downloader.knownId(id) == null) {
+                answer = suggestions.nativeSong(id);
             }
+        } else if (path.startsWith("/api/album/slskd-album-")) {
+            answer = suggestions.nativeAlbum(path.substring("/api/album/".length()));
         }
-        return false;
+        if (answer == null) return false;
+        send(exchange, "application/json", answer.toString());
+        return true;
     }
 
-    private void forwardSuggestedSongAction(HttpExchange exchange, byte[] body)
+    /** Sends silence while downloading, then the song itself in the same stream. */
+    private void streamWhenReady(HttpExchange exchange, byte[] body, String id)
+            throws IOException, InterruptedException {
+        downloader.start(id, suggestions.lookUp(id));
+
+        exchange.getResponseHeaders().set("Content-Type", "audio/mpeg");
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+        if (exchange.getRequestMethod().equals("HEAD")) {
+            exchange.sendResponseHeaders(200, -1);
+            return;
+        }
+        exchange.sendResponseHeaders(200, 0); // 0 = length unknown
+
+        OutputStream out = exchange.getResponseBody();
+        String realId;
+        while ((realId = downloader.knownId(id)) == null) {
+            if (downloader.hasFailed(id)) return; // ends the track, so the app moves on
+            out.write(SILENT_SECOND);
+            out.flush();
+            Thread.sleep(1000); // real-time pace, so the app doesn't buffer much silence
+        }
+        sendAsMp3(exchange, body, id, realId);
+    }
+
+    /** ffmpeg converts the song to the same kind of MP3 as the silence. */
+    private void sendAsMp3(HttpExchange exchange, byte[] body, String id, String realId)
+            throws IOException {
+        // The app's own login, from the URL or the form body. format=raw: the original file
+        String query = exchange.getRequestURI().getRawQuery();
+        String params = (query == null ? "" : query) + "&" + new String(body, StandardCharsets.UTF_8);
+        params = params.replaceAll("(^|&)(format|maxBitRate|timeOffset)=[^&]*", "")
+                .replace(id, realId);
+        String source = navidrome.url("/rest/stream.view?" + params + "&format=raw");
+
+        Process ffmpeg = new ProcessBuilder("ffmpeg", "-v", "quiet", "-i", source,
+                "-map", "0:a:0", "-ar", "44100", "-ac", "2", "-b:a", "192k",
+                "-write_xing", "0", "-id3v2_version", "0", "-f", "mp3", "-")
+                .redirectError(ProcessBuilder.Redirect.DISCARD) // could show the login
+                .start();
+        try (InputStream song = ffmpeg.getInputStream()) {
+            song.transferTo(exchange.getResponseBody());
+        } finally {
+            ffmpeg.destroy(); // also when the app skips
+        }
+    }
+
+    private static byte[] silentMp3(int frames) {
+        byte[] audio = new byte[417 * frames];
+        for (int start = 0; start < audio.length; start += 417) {
+            audio[start] = (byte) 0xFF; // frame header; an all-zero frame is silent
+            audio[start + 1] = (byte) 0xFB;
+            audio[start + 2] = (byte) 0x90;
+        }
+        return audio;
+    }
+
+    /** A successful Subsonic answer, in the format the app asked for. */
+    private void sendOk(HttpExchange exchange, Map<String, String> params, ObjectNode song)
+            throws IOException {
+        boolean json = params.getOrDefault("f", "xml").startsWith("json");
+        String answer;
+        if (json) {
+            answer = "{\"subsonic-response\":{\"status\":\"ok\",\"version\":\"1.16.1\""
+                    + (song == null ? "" : ",\"song\":" + song) + "}}";
+        } else {
+            StringBuilder xml = new StringBuilder("<subsonic-response "
+                    + "xmlns=\"http://subsonic.org/restapi\" status=\"ok\" version=\"1.16.1\">");
+            if (song != null) {
+                xml.append("<song");
+                song.fields().forEachRemaining(field -> xml.append(' ').append(field.getKey())
+                        .append("=\"").append(field.getValue().asText().replace("&", "&amp;")
+                                .replace("<", "&lt;").replace("\"", "&quot;")).append('"'));
+                xml.append("/>");
+            }
+            answer = xml.append("</subsonic-response>").toString();
+        }
+        send(exchange, json ? "application/json" : "application/xml", answer);
+    }
+
+    private static void send(HttpExchange exchange, String type, String text) throws IOException {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", type);
+        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+        exchange.sendResponseHeaders(200, bytes.length);
+        exchange.getResponseBody().write(bytes);
+    }
+
+    /** Forwards a request, swapping suggestion IDs for Navidrome IDs wherever they appear. */
+    private void forwardWithRealIds(HttpExchange exchange, byte[] body)
             throws IOException, InterruptedException {
         URI uri = exchange.getRequestURI();
-        Set<String> names = songIdParameters(uri);
-        String forwardedPath = replaceSuggestedIds(uri.getRawPath(), uri.getRawQuery(), names);
-        byte[] forwardedBody = replaceSuggestedIdsInForm(body, names);
+        boolean download = NEEDS_REAL_SONG.matcher(uri.getPath()).matches();
 
-        HttpResponse<InputStream> response = navidrome.forward(
-                exchange.getRequestMethod(),
-                forwardedPath,
-                forwardableHeaders(exchange.getRequestHeaders()),
-                forwardedBody
-        );
-        sendBack(exchange, response);
-    }
-
-    private String replaceSuggestedIds(String path, String encodedParams, Set<String> names)
-            throws IOException, InterruptedException {
-        if (encodedParams == null || encodedParams.isBlank()) {
-            return path;
-        }
-        return path + "?" + rewriteSuggestedParams(encodedParams, names);
-    }
-
-    private byte[] replaceSuggestedIdsInForm(byte[] body, Set<String> names)
-            throws IOException, InterruptedException {
-        if (body.length == 0) {
-            return body;
-        }
-        String rewritten = rewriteSuggestedParams(
-                new String(body, StandardCharsets.UTF_8), names);
-        return rewritten.getBytes(StandardCharsets.UTF_8);
-    }
-
-    private String rewriteSuggestedParams(String encodedParams, Set<String> names)
-            throws IOException, InterruptedException {
-        String[] parts = encodedParams.split("&", -1);
-        for (int i = 0; i < parts.length; i++) {
-            String[] pair = parts[i].split("=", 2);
-            String name = URLDecoder.decode(pair[0], StandardCharsets.UTF_8);
-            if (!names.contains(name) || pair.length != 2) {
-                continue;
-            }
-
-            String value = URLDecoder.decode(pair[1], StandardCharsets.UTF_8);
-            if (value.startsWith("slskd-")) {
-                String realId = resolveSuggestedSongId(value);
-                parts[i] = pair[0] + "=" + URLEncoder.encode(realId, StandardCharsets.UTF_8);
-            }
-        }
-        return String.join("&", parts);
-    }
-
-    /** Resolves a suggested song even when the user favourites/adds it before playing it. */
-    private synchronized String resolveSuggestedSongId(String suggestedId)
-            throws IOException, InterruptedException {
-        String cached = resolvedSongIds.get(suggestedId);
-        if (cached != null) {
-            return cached;
-        }
-
-        SongSuggestions.Song song = suggestions.lookUp(suggestedId);
-        if (song == null) {
-            throw new IOException("Unknown or expired slskd suggestion ID: " + suggestedId);
-        }
-        if (!downloader.downloadAndWait(song.username(), song.filename(), song.size())) {
-            throw new IOException("slskd download did not complete for " + song.filename());
-        }
-
-        startLibraryScanAndWait();
-        String realId = findSongId(song);
-        if (realId == null) {
-            throw new IOException("Downloaded song was not found in Navidrome: "
-                    + song.artist() + " - " + song.title());
-        }
-
-        resolvedSongIds.put(suggestedId, realId);
-        return realId;
-    }
-
-    private void startLibraryScanAndWait() throws IOException, InterruptedException {
-        JsonNode start = callNavidrome(navidromeAdmin.get(
-                "/rest/startScan.view", Map.of("f", "json")));
-        requireSubsonicSuccess(start, "startScan");
-
-        boolean sawScanning = false;
-        for (int attempt = 0; attempt < SCAN_TIMEOUT_SECONDS; attempt++) {
-            JsonNode status = callNavidrome(navidromeAdmin.get(
-                    "/rest/getScanStatus.view", Map.of("f", "json")));
-            requireSubsonicSuccess(status, "getScanStatus");
-
-            boolean scanning = status.path("subsonic-response")
-                    .path("scanStatus").path("scanning").asBoolean(false);
-            if (scanning) {
-                sawScanning = true;
-            } else if (sawScanning || attempt >= 5) {
-                return;
-            }
-            Thread.sleep(1_000L);
-        }
-        throw new IOException("Timed out waiting for Navidrome's library scan to finish");
-    }
-
-    private String findSongId(SongSuggestions.Song song)
-            throws IOException, InterruptedException {
-        String query = song.artist() + " " + song.title();
-        JsonNode result = callNavidrome(navidrome.get("/rest/search3.view", Map.of(
-                "query", query,
-                "songCount", "50",
-                "songOffset", "0",
-                "f", "json"
-        )));
-        requireSubsonicSuccess(result, "search3");
-
-        JsonNode songs = result.path("subsonic-response")
-                .path("searchResult3").path("song");
-        String wantedTitle = normalize(song.title());
-        String wantedArtist = normalize(song.artist());
-        String titleOnlyMatch = null;
-
-        if (songs.isArray()) {
-            for (JsonNode candidate : songs) {
-                String candidateTitle = normalize(candidate.path("title").asText(""));
-                String candidateArtist = normalize(candidate.path("artist").asText(""));
-                String id = candidate.path("id").asText("");
-                if (id.isBlank() || !candidateTitle.equals(wantedTitle)) {
-                    continue;
-                }
-                if (wantedArtist.equals("unknown") || candidateArtist.equals(wantedArtist)) {
-                    return id;
-                }
-                if (titleOnlyMatch == null) {
-                    titleOnlyMatch = id;
-                }
-            }
-        }
-        return titleOnlyMatch;
-    }
-
-    private static JsonNode callNavidrome(HttpResponse<String> response) throws IOException {
-        if (response.statusCode() / 100 != 2) {
-            throw new IOException("Navidrome answered " + response.statusCode()
-                    + ": " + response.body());
-        }
-        if (response.body().isBlank()) {
-            throw new IOException("Navidrome returned an empty API response");
-        }
-        return JSON.readTree(response.body());
-    }
-
-    private static void requireSubsonicSuccess(JsonNode response, String operation)
-            throws IOException {
-        JsonNode subsonic = response.path("subsonic-response");
-        if (!"ok".equalsIgnoreCase(subsonic.path("status").asText(""))) {
-            JsonNode error = subsonic.path("error");
-            throw new IOException("Navidrome " + operation + " failed: "
-                    + error.path("message").asText(error.toString()));
-        }
-    }
-
-    private static String normalize(String value) {
-        return value == null ? "" : value.toLowerCase(java.util.Locale.ROOT)
-                                    .replaceAll("[^\\p{L}\\p{N}]", "");
-    }
-
-    private static String replaceQueryId(URI uri, String realId) {
-        String rawQuery = uri.getRawQuery();
-        if (rawQuery == null || rawQuery.isBlank()) {
-            return uri.getRawPath();
-        }
-        String[] parts = rawQuery.split("&", -1);
-        for (int i = 0; i < parts.length; i++) {
-            String[] pair = parts[i].split("=", 2);
-            String name = URLDecoder.decode(pair[0], StandardCharsets.UTF_8);
-            if (name.equals("id")) {
-                parts[i] = pair[0] + "=" + URLEncoder.encode(realId, StandardCharsets.UTF_8);
-            }
-        }
-        return uri.getRawPath() + "?" + String.join("&", parts);
-    }
-
-    private static byte[] replaceFormId(byte[] body, String realId) {
-        if (body.length == 0) {
-            return body;
-        }
+        String target = replaceIds(pathAndQuery(uri), download);
         String form = new String(body, StandardCharsets.UTF_8);
-        String[] parts = form.split("&", -1);
-        boolean changed = false;
-        for (int i = 0; i < parts.length; i++) {
-            String[] pair = parts[i].split("=", 2);
-            String name = URLDecoder.decode(pair[0], StandardCharsets.UTF_8);
-            if (name.equals("id")) {
-                parts[i] = pair[0] + "=" + URLEncoder.encode(realId, StandardCharsets.UTF_8);
-                changed = true;
-            }
+        if (form.contains("slskd-")) {
+            body = replaceIds(form, download).getBytes(StandardCharsets.UTF_8);
         }
-        return changed ? String.join("&", parts).getBytes(StandardCharsets.UTF_8) : body;
+
+        sendBack(exchange, navidrome.forward(exchange.getRequestMethod(), target,
+                forwardableHeaders(exchange.getRequestHeaders()), body));
+    }
+
+    private String replaceIds(String text, boolean download)
+            throws IOException, InterruptedException {
+        Matcher matcher = SUGGESTED_ID.matcher(text);
+        StringBuilder result = new StringBuilder();
+        while (matcher.find()) {
+            String id = matcher.group();
+            String realId = downloader.knownId(id);
+            SongSuggestions.Song song = suggestions.lookUp(id);
+            if (realId == null && download && song != null) {
+                realId = downloader.fetch(id, song);
+            }
+            matcher.appendReplacement(result,
+                    Matcher.quoteReplacement(realId == null ? id : realId));
+        }
+        matcher.appendTail(result);
+        return result.toString();
     }
 
     private static boolean wantsSuggestions(URI uri, Map<String, String> params, String term) {
-        return uri.getPath().startsWith("/rest/search3")
+        return uri.getPath().matches("/rest/search[23](\\.view)?")
                 && !term.isBlank()
                 && !term.equals("\"\"")
                 && !params.getOrDefault("songCount", "20").equals("0")
@@ -391,17 +264,17 @@ public class NavidromeProxy {
                 forwardableHeaders(exchange.getRequestHeaders());
         headers.keySet().removeIf(name -> name.equalsIgnoreCase("accept-encoding"));
 
-        HttpResponse<InputStream> response = forwardToNavidrome(exchange, body, headers);
+        HttpResponse<InputStream> response = navidrome.forward(exchange.getRequestMethod(),
+                pathAndQuery(exchange.getRequestURI()), headers, body);
         byte[] answer;
         try (InputStream in = response.body()) {
             answer = in.readAllBytes();
         }
 
         String type = response.headers().firstValue("content-type").orElse("");
-        if (type.contains("json")) {
+        if (type.contains("json") || type.contains("xml")) {
             try {
-                answer = suggestions.addTo(answer, term);
-                System.out.println("Added slskd suggestions for: " + term);
+                answer = suggestions.addTo(answer, term, type.contains("xml"));
             } catch (IOException e) {
                 System.err.println("Could not add slskd suggestions: " + e);
                 // Still return Navidrome's original response.
@@ -423,17 +296,6 @@ public class NavidromeProxy {
         }
     }
 
-    private HttpResponse<InputStream> forwardToNavidrome(
-            HttpExchange exchange, byte[] body, Map<String, List<String>> headers)
-            throws IOException, InterruptedException {
-        return navidrome.forward(
-                exchange.getRequestMethod(),
-                pathAndQuery(exchange.getRequestURI()),
-                headers,
-                body
-        );
-    }
-
     /** Parameters from the URL (GET) and from the body (POST). */
     private static Map<String, String> params(URI uri, byte[] body) {
         Map<String, String> result = new HashMap<>();
@@ -442,10 +304,7 @@ public class NavidromeProxy {
 
         for (String param : all.split("&")) {
             String[] pair = param.split("=", 2);
-            if (pair.length == 2 && (
-                    pair[0].equals("query")
-                            || pair[0].equals("id")
-                            || pair[0].startsWith("song"))) {
+            if (pair.length == 2 && (Set.of("query", "id", "f").contains(pair[0]) || pair[0].startsWith("song"))) {
                 result.put(
                         URLDecoder.decode(pair[0], StandardCharsets.UTF_8),
                         URLDecoder.decode(pair[1], StandardCharsets.UTF_8)

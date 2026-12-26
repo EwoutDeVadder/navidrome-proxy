@@ -1,151 +1,181 @@
 package NavidromeProxy;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
-/**
- * Queues the exact slskd file selected from a search result and can wait for
- * slskd to report that the transfer has completed successfully.
- */
+/** Turns a suggestion into a real Navidrome song: download, scan, find. */
 public class Downloader {
-    private static final ObjectMapper JSON = new ObjectMapper();
-    private static final long DOWNLOAD_TIMEOUT_MILLIS = 15 * 60 * 1000L;
-    private static final long POLL_INTERVAL_MILLIS = 1_000L;
+    private static final long DOWNLOAD_TIMEOUT_MILLIS = 15 * 60 * 1000;
 
-    private final Request slskd;
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private final Set<String> requested = ConcurrentHashMap.newKeySet();
+    private final Request slskd, navidrome, navidromeAdmin;
+    private final ExecutorService workers = Executors.newCachedThreadPool();
+    /** One job per suggestion ID. A finished job holds the Navidrome song ID. */
+    private final Map<String, Future<String>> jobs = new ConcurrentHashMap<>();
 
-    public Downloader(Request slskd) {
+    public Downloader(Request slskd, Request navidrome, Request navidromeAdmin) {
         this.slskd = slskd;
+        this.navidrome = navidrome;
+        this.navidromeAdmin = navidromeAdmin;
     }
 
-    /** Returns immediately; retained for callers that only need to queue a file. */
-    public void download(String username, String filename, long size) {
-        String key = key(username, filename, size);
-        if (!requested.add(key)) {
-            return;
+    /** The Navidrome ID if this suggestion is already in the library, otherwise null. */
+    public String knownId(String suggestedId) throws InterruptedException {
+        Future<String> job = jobs.get(suggestedId);
+        try {
+            return job != null && job.isDone() ? job.get() : null;
+        } catch (ExecutionException e) {
+            return null;
         }
-
-        worker.submit(() -> {
-            try {
-                queueExactFile(username, filename, size);
-            } catch (Exception e) {
-                requested.remove(key);
-                System.err.println("Could not queue slskd file: " + e);
-            }
-        });
     }
 
-    /**
-     * Queues the selected file once, then waits until slskd reports Succeeded
-     * (or a terminal failure / timeout). This is used before asking Navidrome
-     * to scan the library.
-     */
-    public boolean downloadAndWait(String username, String filename, long size)
-            throws IOException, InterruptedException {
-        String key = key(username, filename, size);
-        if (requested.add(key)) {
+    /** Starts the download without waiting. A failed one is tried again. */
+    public void start(String suggestedId, SongSuggestions.Song song) {
+        jobs.compute(suggestedId, (id, job) -> job == null || job.isDone() && failed(job)
+                ? workers.submit(() -> {
             try {
-                queueExactFile(username, filename, size);
-            } catch (IOException | InterruptedException e) {
-                requested.remove(key);
+                return downloadAndIndex(song);
+            } catch (Exception e) {
+                System.err.println("Download failed: " + e);
                 throw e;
             }
-        }
-
-        long deadline = System.currentTimeMillis() + DOWNLOAD_TIMEOUT_MILLIS;
-        String encodedUsername = encodePathSegment(username);
-        String path = "/api/v0/transfers/downloads/" + encodedUsername;
-
-        while (System.currentTimeMillis() < deadline) {
-            JsonNode transfers = call(slskd.get(path, Map.of()));
-
-            JsonNode directories = transfers.path("directories");
-
-            if (directories.isArray()) {
-                for (JsonNode directory : directories) {
-                    JsonNode files = directory.path("files");
-
-                    if (!files.isArray()) {
-                        continue;
-                    }
-
-                    for (JsonNode transfer : files) {
-                        if (!filename.equals(transfer.path("filename").asText())
-                                || transfer.path("size").asLong(-1) != size) {
-                            continue;
-                        }
-
-                        String state = transfer.path("state").asText("");
-
-                        if (state.contains("Succeeded")
-                                || state.contains("Completed")) {
-                            return true;
-                        }
-
-                        if (state.contains("Cancelled")
-                                || state.contains("TimedOut")
-                                || state.contains("Errored")
-                                || state.contains("Rejected")
-                                || state.contains("Aborted")
-                                || state.contains("Failed")) {
-                            requested.remove(key);
-                            System.err.println("slskd download failed: " + state
-                                    + " for " + filename);
-                            return false;
-                        }
-                    }
-                }
-            }
-
-            Thread.sleep(POLL_INTERVAL_MILLIS);
-        }
-
-        requested.remove(key);
-        System.err.println("Timed out waiting for slskd download: " + filename);
-        return false;
+        })
+                : job);
     }
 
-    private void queueExactFile(String username, String filename, long size)
+    public boolean hasFailed(String suggestedId) {
+        Future<String> job = jobs.get(suggestedId);
+        return job != null && job.isDone() && failed(job);
+    }
+
+    private static boolean failed(Future<String> job) {
+        try {
+            job.get(); // only called when done, so this does not wait
+            return false;
+        } catch (ExecutionException e) {
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    /** Downloads if needed and waits. Simultaneous requests share one job. */
+    public String fetch(String suggestedId, SongSuggestions.Song song)
             throws IOException, InterruptedException {
-        String encodedUsername = encodePathSegment(username);
-        String body = JSON.writeValueAsString(
-                List.of(Map.of("filename", filename, "size", size))
-        );
-
-        call(slskd.postJson(
-                "/api/v0/transfers/downloads/" + encodedUsername,
-                body
-        ));
-
-        System.out.println("Queued from " + username + ": " + filename);
-    }
-
-    private static String key(String username, String filename, long size) {
-        return username + "|" + filename + "|" + size;
-    }
-
-    private static String encodePathSegment(String value) {
-        return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
-    }
-
-    private static JsonNode call(java.net.http.HttpResponse<String> response)
-            throws IOException {
-        if (response.statusCode() / 100 != 2) {
-            throw new IOException("slskd answered " + response.statusCode()
-                    + ": " + response.body());
+        Future<String> job = jobs.computeIfAbsent(suggestedId,
+                id -> workers.submit(() -> downloadAndIndex(song)));
+        try {
+            return job.get();
+        } catch (ExecutionException e) {
+            jobs.remove(suggestedId, job); // allow a retry
+            throw new IOException("Could not get " + song.filename(), e.getCause());
         }
-        return response.body().isBlank() ? JSON.nullNode() : JSON.readTree(response.body());
+    }
+
+    private String downloadAndIndex(SongSuggestions.Song song)
+            throws IOException, InterruptedException {
+        String transfers = "/api/v0/transfers/downloads/" + Request.encode(song.username());
+
+        if (!"done".equals(state(transfers, song))) {
+            slskd.postJson(transfers,
+                    List.of(Map.of("filename", song.filename(), "size", song.size())));
+            System.out.println("Queued from " + song.username() + ": " + song.filename());
+            waitForDownload(transfers, song);
+        }
+
+        for (int attempt = 0; attempt < 60; attempt++) {
+            if (attempt % 15 == 0) call(navidromeAdmin, "startScan", Map.of());
+            Thread.sleep(2000);
+            String id = findSongId(song, attempt % 5 == 0);
+            if (id != null) {
+                System.out.println("In library: " + song.title() + " (" + id + ")");
+                return id;
+            }
+        }
+        throw new IOException("Downloaded, but Navidrome did not index it");
+    }
+
+    private void waitForDownload(String transfers, SongSuggestions.Song song)
+            throws IOException, InterruptedException {
+        long deadline = System.currentTimeMillis() + DOWNLOAD_TIMEOUT_MILLIS;
+        while (System.currentTimeMillis() < deadline) {
+            String state = state(transfers, song);
+            if ("done".equals(state)) return;
+            if ("failed".equals(state)) throw new IOException("slskd reports a failed download");
+            Thread.sleep(1000);
+        }
+        throw new IOException("Download timed out");
+    }
+
+    /** "done", "busy", "failed", or "none" if slskd has no such transfer. */
+    private String state(String transfers, SongSuggestions.Song song)
+            throws IOException, InterruptedException {
+        JsonNode user;
+        try {
+            user = slskd.getJson(transfers, Map.of());
+        } catch (IOException e) {
+            if (e.getMessage() != null && e.getMessage().contains("answered 404")) return "none";
+            throw e;
+        }
+
+        String result = "none";
+        for (JsonNode directory : user.path("directories")) {
+            for (JsonNode file : directory.path("files")) {
+                if (!song.filename().equals(file.path("filename").asText())) continue;
+                String state = file.path("state").asText(); // e.g. "Completed, Errored"
+                if (state.contains("Succeeded")) return "done";
+                if (!state.contains("Completed")) result = "busy";
+                else if (result.equals("none")) result = "failed";
+            }
+        }
+        return result;
+    }
+
+    /** Matches on exact file size, as file names and tags often differ. */
+    private String findSongId(SongSuggestions.Song song, boolean wholeLibrary)
+            throws IOException, InterruptedException {
+        String id = searchBySize(song.title(), 0, song.size()).id();
+        if (id != null || !wholeLibrary) return id;
+
+        for (int offset = 0; ; offset += 500) {
+            Page page = searchBySize("\"\"", offset, song.size());
+            if (page.id() != null || page.count() < 500) return page.id();
+        }
+    }
+
+    private record Page(String id, int count) {}
+
+    private Page searchBySize(String query, int offset, long size)
+            throws IOException, InterruptedException {
+        JsonNode songs = call(navidrome, "search3", Map.of("query", query,
+                "songCount", "500", "songOffset", Integer.toString(offset),
+                "artistCount", "0", "albumCount", "0"))
+                .path("searchResult3").path("song");
+        for (JsonNode song : songs) {
+            if (song.path("size").asLong() == size) {
+                return new Page(song.path("id").asText(), songs.size());
+            }
+        }
+        return new Page(null, songs.size());
+    }
+
+    private static JsonNode call(Request server, String method, Map<String, String> params)
+            throws IOException, InterruptedException {
+        Map<String, String> query = new java.util.HashMap<>(params);
+        query.putAll(Map.of("f", "json", "v", "1.16.1", "c", "slskd-proxy"));
+        JsonNode response = server.getJson("/rest/" + method + ".view", query)
+                .path("subsonic-response");
+        if (!"ok".equals(response.path("status").asText())) {
+            throw new IOException("Navidrome " + method + " failed: " + response.path("error"));
+        }
+        return response;
     }
 }
