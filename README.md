@@ -4,7 +4,7 @@ A small proxy between your music app and [Navidrome](https://www.navidrome.org/)
 When you search, it adds matching songs from Soulseek (through [slskd](https://github.com/slskd/slskd)),
 marked `[SLSKD]`. Playing one downloads it into your library.
 
-    music app  ->  proxy :8080  ->  Navidrome :4533
+    music app  ->  proxy :9985  ->  Navidrome :4533
                         |
                         +-------->  slskd :5030
 
@@ -14,20 +14,9 @@ marked `[SLSKD]`. Playing one downloads it into your library.
 
 It works with apps that search through the Subsonic API.
 
-## Setup
-
-1. Put this folder next to your `docker-compose.yml`, or use the included one.
-2. Copy `.env.example` to `.env` and fill it in.
-3. Create the folders, owned by user 1000: `mkdir -p music/slskd navidrome-data slskd-data`
-4. Run `docker compose up -d --build`.
-5. Open Navidrome once through `http://<server>:8080` and create the admin account.
-   Use the same name and password as in `.env`.
-6. Point your music app at port 8080.
-
 ### Adding it to an existing compose file
 
-Copy the `navidrome-proxy` service, and set `build:` to the folder with the Dockerfile
-(for example `./navidrome-proxy`). Then check:
+Copy the `navidrome-proxy` service (down below).
 
 - The proxy, Navidrome and slskd share a Docker network.
 - slskd downloads into a folder **inside Navidrome's music folder**.
@@ -45,9 +34,6 @@ Copy the `navidrome-proxy` service, and set `build:` to the folder with the Dock
 | `PORT` | no | `9985` | Port inside the container, configurable            |
 
 ## Docker Compose
-
-Move the router from Navidrome to the proxy (adjust names to your setup), remove the
-`ports` entry, and put the proxy on Traefik's network:
 
     services:
         navidrome-proxy:
