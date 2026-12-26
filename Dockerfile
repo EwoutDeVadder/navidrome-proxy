@@ -10,8 +10,8 @@ RUN javac -cp "lib/*" -sourcepath src -d out src/Main.java
 FROM eclipse-temurin:21-jre
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg espeak-ng && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY --from=build --chmod=644 /app/lib/ lib/
+COPY --from=build --chmod=755 /app/lib/ lib/
 COPY --from=build /app/out/ out/
 USER 1000:1000
-EXPOSE 8080
+EXPOSE 9985
 CMD ["java", "-cp", "out:lib/*", "Main"]
