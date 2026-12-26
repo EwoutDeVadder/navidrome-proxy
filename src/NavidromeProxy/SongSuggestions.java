@@ -49,7 +49,8 @@ public class SongSuggestions {
     private final Map<String, Search> cache = new ConcurrentHashMap<>();
     private final Map<String, Song> suggested = new ConcurrentHashMap<>();
     private final ExecutorService workers = Executors.newCachedThreadPool();
-    private volatile String latestTerm = "";
+    /** What each user searched for last. */
+    private final Map<String, String> latestTerms = new ConcurrentHashMap<>();
 
     public record Song(String artist, String title, String album, String username,
                        String filename, long size, int bitRate, int duration,
@@ -67,12 +68,13 @@ public class SongSuggestions {
     }
 
     /** Works for search2 and search3, answered in JSON or XML. */
-    public byte[] addTo(byte[] navidromeAnswer, String term, boolean xml)
+    public byte[] addTo(byte[] navidromeAnswer, String term, boolean xml, String user)
             throws IOException, InterruptedException {
-        return xml ? addToXml(navidromeAnswer, term) : addToJson(navidromeAnswer, term);
+        return xml ? addToXml(navidromeAnswer, term, user)
+                : addToJson(navidromeAnswer, term, user);
     }
 
-    private byte[] addToJson(byte[] answer, String term) throws IOException, InterruptedException {
+    private byte[] addToJson(byte[] answer, String term, String user) throws IOException, InterruptedException {
         JsonNode root = Request.JSON.readTree(answer);
         JsonNode response = root.path("subsonic-response");
         String key = response.has("searchResult2") ? "searchResult2" : "searchResult3";
@@ -83,11 +85,11 @@ public class SongSuggestions {
         for (JsonNode song : songs) {
             seen.add(clean(song.path("title").asText() + " " + song.path("artist").asText()));
         }
-        songs.addAll(newEntries(term, seen));
+        songs.addAll(newEntries(term, user, seen));
         return Request.JSON.writeValueAsBytes(root);
     }
 
-    private byte[] addToXml(byte[] answer, String term) throws IOException, InterruptedException {
+    private byte[] addToXml(byte[] answer, String term, String user) throws IOException, InterruptedException {
         try {
             Document document = DocumentBuilderFactory.newInstance().newDocumentBuilder()
                     .parse(new ByteArrayInputStream(answer));
@@ -101,7 +103,7 @@ public class SongSuggestions {
                 Element song = (Element) existing.item(i);
                 seen.add(clean(song.getAttribute("title") + " " + song.getAttribute("artist")));
             }
-            for (ObjectNode entry : newEntries(term, seen)) {
+            for (ObjectNode entry : newEntries(term, user, seen)) {
                 Element song = document.createElementNS(result.getNamespaceURI(), "song");
                 entry.fields().forEachRemaining(field ->
                         song.setAttribute(field.getKey(), field.getValue().asText()));
@@ -116,10 +118,10 @@ public class SongSuggestions {
         }
     }
 
-    private List<ObjectNode> newEntries(String term, Set<String> seen)
+    private List<ObjectNode> newEntries(String term, String user, Set<String> seen)
             throws IOException, InterruptedException {
         List<ObjectNode> entries = new ArrayList<>();
-        for (Song song : find(term)) {
+        for (Song song : find(term, user)) {
             if (entries.size() == MAX_SUGGESTIONS) break;
             if (seen.add(clean(song.title() + " " + song.artist()))) entries.add(entry(song));
         }
@@ -202,18 +204,18 @@ public class SongSuggestions {
     }
 
     /** Waits for typing to stop. Identical requests share one search. */
-    private List<Song> find(String term) throws IOException, InterruptedException {
+    private List<Song> find(String term, String user) throws IOException, InterruptedException {
         String key = clean(term);
         if (key.isEmpty()) return List.of();
 
-        latestTerm = key;
+        latestTerms.put(user, key);
         Thread.sleep(TYPING_PAUSE_MILLIS);
-        if (!key.equals(latestTerm)) return List.of(); // the user typed on
+        if (!key.equals(latestTerms.get(user))) return List.of(); // the user typed on
 
         long now = System.currentTimeMillis();
         cache.values().removeIf(search -> now - search.startedAt() > CACHE_MILLIS);
         Search search = cache.computeIfAbsent(key,
-                k -> new Search(now, new FutureTask<>(() -> searchSlskd(term))));
+                k -> new Search(now, new FutureTask<>(() -> searchSlskd(term, key))));
         workers.execute(search.result()); // does nothing if it already started
 
         try {
@@ -230,14 +232,15 @@ public class SongSuggestions {
         }
     }
 
-    private List<Song> searchSlskd(String term) throws IOException, InterruptedException {
+    private List<Song> searchSlskd(String term, String key) throws IOException, InterruptedException {
         // In Soulseek a leading "-" excludes a word, so drop "artist - title" dashes
         String path = "/api/v0/searches/" + startSearch(term.replaceAll("(^|\\s)-+", " ").trim());
 
         // Results only become available once the search has finished
-        if (!finished(path, 8)) {
+        if (!finished(path, key, 8)) {
             slskd.put(path); // stop it, which keeps what was found so far
-            finished(path, 2);
+            if (!latestTerms.containsValue(key)) return List.of(); // nobody wants it anymore
+            finished(path, key, 2);
         }
         return rank(slskd.getJson(path + "/responses", Map.of()), term);
     }
@@ -248,8 +251,9 @@ public class SongSuggestions {
                 .path("id").asText();
     }
 
-    private boolean finished(String path, int seconds) throws IOException, InterruptedException {
-        for (int i = 0; i < seconds * 2; i++) {
+    /** False on time-out, or as soon as every user has moved on to another search. */
+    private boolean finished(String path, String key, int seconds) throws IOException, InterruptedException {
+        for (int i = 0; i < seconds * 2 && latestTerms.containsValue(key); i++) {
             if (slskd.getJson(path, Map.of()).path("isComplete").asBoolean()) return true;
             Thread.sleep(500);
         }

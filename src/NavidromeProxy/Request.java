@@ -65,6 +65,10 @@ public class Request {
         return sendJson("PUT", path, null);
     }
 
+    public JsonNode delete(String path) throws IOException, InterruptedException {
+        return sendJson("DELETE", path, null);
+    }
+
     /** Passes an app's request on unchanged, using the app's own headers. */
     public HttpResponse<InputStream> forward(String method, String rawPathAndQuery,
                                              Map<String, List<String>> headers, byte[] body)

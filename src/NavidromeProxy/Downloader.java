@@ -14,11 +14,19 @@ import java.util.concurrent.Future;
 /** Turns a suggestion into a real Navidrome song: download, scan, find. */
 public class Downloader {
     private static final long DOWNLOAD_TIMEOUT_MILLIS = 15 * 60 * 1000;
+    private static final long STALL_TIMEOUT_MILLIS = 2 * 60 * 1000;
 
     private final Request slskd, navidrome, navidromeAdmin;
     private final ExecutorService workers = Executors.newCachedThreadPool();
     /** One job per suggestion ID. A finished job holds the Navidrome song ID. */
     private final Map<String, Future<String>> jobs = new ConcurrentHashMap<>();
+
+    /** What to tell the listener about each download. */
+    private final Map<SongSuggestions.Song, String> progress = new ConcurrentHashMap<>();
+
+    public String progress(SongSuggestions.Song song) {
+        return progress.getOrDefault(song, "Still looking for your song.");
+    }
 
     public Downloader(Request slskd, Request navidrome, Request navidromeAdmin) {
         this.slskd = slskd;
@@ -82,14 +90,16 @@ public class Downloader {
 
     private String downloadAndIndex(SongSuggestions.Song song)
             throws IOException, InterruptedException {
+        progress.remove(song); // forget an earlier attempt
         String transfers = "/api/v0/transfers/downloads/" + Request.encode(song.username());
 
-        if (!"done".equals(state(transfers, song))) {
+        if (!succeeded(findTransfer(transfers, song))) {
             slskd.postJson(transfers,
                     List.of(Map.of("filename", song.filename(), "size", song.size())));
             System.out.println("Queued from " + song.username() + ": " + song.filename());
             waitForDownload(transfers, song);
         }
+        progress.put(song, "Almost ready. Adding it to your library.");
 
         for (int attempt = 0; attempt < 60; attempt++) {
             if (attempt % 15 == 0) call(navidromeAdmin, "startScan", Map.of());
@@ -103,37 +113,71 @@ public class Downloader {
         throw new IOException("Downloaded, but Navidrome did not index it");
     }
 
+    /** Gives up after 2 minutes without new data, or 15 minutes in total. */
     private void waitForDownload(String transfers, SongSuggestions.Song song)
             throws IOException, InterruptedException {
-        long deadline = System.currentTimeMillis() + DOWNLOAD_TIMEOUT_MILLIS;
-        while (System.currentTimeMillis() < deadline) {
-            String state = state(transfers, song);
-            if ("done".equals(state)) return;
-            if ("failed".equals(state)) throw new IOException("slskd reports a failed download");
+        long start = System.currentTimeMillis();
+        long lastChange = start;
+        long received = 0;
+
+        while (true) {
+            JsonNode transfer = findTransfer(transfers, song);
+            if (succeeded(transfer)) return;
+
+            String state = transfer == null ? "" : transfer.path("state").asText();
+            if (state.contains("Completed")) {
+                throw new IOException("slskd reports: " + state);
+            }
+            long now = System.currentTimeMillis();
+            long bytes = transfer == null ? 0 : transfer.path("bytesTransferred").asLong();
+            if (bytes != received) {
+                received = bytes;
+                lastChange = now;
+            }
+            progress.put(song, state.contains("Queued")
+                    ? "Waiting in the other user's queue."
+                    : "Still downloading, " + received * 100 / Math.max(song.size(), 1) + " percent.");
+
+            if (now - lastChange > STALL_TIMEOUT_MILLIS || now - start > DOWNLOAD_TIMEOUT_MILLIS) {
+                cancel(transfers, transfer);
+                throw new IOException("Download stalled");
+            }
             Thread.sleep(1000);
         }
-        throw new IOException("Download timed out");
     }
 
-    /** "done", "busy", "failed", or "none" if slskd has no such transfer. */
-    private String state(String transfers, SongSuggestions.Song song)
+    private void cancel(String transfers, JsonNode transfer) throws InterruptedException {
+        if (transfer == null) return;
+        try {
+            slskd.delete(transfers + "/" + transfer.path("id").asText() + "?remove=true");
+        } catch (IOException e) {
+            System.err.println("Could not cancel the download: " + e.getMessage());
+        }
+    }
+
+    private static boolean succeeded(JsonNode transfer) {
+        return transfer != null && transfer.path("state").asText().contains("Succeeded");
+    }
+
+    /** The most useful transfer of this file (succeeded, else active, else failed), or null. */
+    private JsonNode findTransfer(String transfers, SongSuggestions.Song song)
             throws IOException, InterruptedException {
         JsonNode user;
         try {
             user = slskd.getJson(transfers, Map.of());
         } catch (IOException e) {
-            if (e.getMessage() != null && e.getMessage().contains("answered 404")) return "none";
+            if (e.getMessage() != null && e.getMessage().contains("answered 404")) return null;
             throw e;
         }
 
-        String result = "none";
+        JsonNode result = null;
         for (JsonNode directory : user.path("directories")) {
             for (JsonNode file : directory.path("files")) {
                 if (!song.filename().equals(file.path("filename").asText())) continue;
-                String state = file.path("state").asText(); // e.g. "Completed, Errored"
-                if (state.contains("Succeeded")) return "done";
-                if (!state.contains("Completed")) result = "busy";
-                else if (result.equals("none")) result = "failed";
+                if (succeeded(file)) return file;
+                if (result == null || !file.path("state").asText().contains("Completed")) {
+                    result = file;
+                }
             }
         }
         return result;

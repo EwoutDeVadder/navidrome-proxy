@@ -185,14 +185,44 @@ public class NavidromeProxy {
         exchange.sendResponseHeaders(200, 0); // 0 = length unknown
 
         OutputStream out = exchange.getResponseBody();
+        SongSuggestions.Song song = suggestions.lookUp(id);
+        play(out, speak("Downloading your song."));
+
         String realId;
-        while ((realId = downloader.knownId(id)) == null) {
-            if (downloader.hasFailed(id)) return; // ends the track, so the app moves on
-            out.write(SILENT_SECOND);
-            out.flush();
-            Thread.sleep(1000); // real-time pace, so the app doesn't buffer much silence
+        for (int second = 1; (realId = downloader.knownId(id)) == null; second++) {
+            if (downloader.hasFailed(id)) {
+                play(out, speak("Sorry, the download failed. Please try another result."));
+                return; // ends the track
+            }
+            play(out, second % 20 == 0 ? speak(downloader.progress(song)) : SILENT_SECOND);
         }
         sendAsMp3(exchange, body, id, realId);
+    }
+
+    /** Sends audio at playing speed, so the app doesn't buffer far ahead. */
+    private static void play(OutputStream out, byte[] mp3)
+            throws IOException, InterruptedException {
+        out.write(mp3);
+        out.flush();
+        Thread.sleep(mp3.length / 16); // 128 kbps is 16 bytes per millisecond
+    }
+
+    /** Spoken text in the same MP3 format as the silence; silence if that fails. */
+    private static byte[] speak(String text) throws InterruptedException {
+        try {
+            List<Process> pipeline = ProcessBuilder.startPipeline(List.of(
+                    new ProcessBuilder("espeak-ng", "-s", "150", "--stdout", text)
+                            .redirectError(ProcessBuilder.Redirect.DISCARD),
+                    new ProcessBuilder("ffmpeg", "-v", "quiet", "-i", "pipe:0",
+                            "-ar", "44100", "-ac", "2", "-b:a", "128k",
+                            "-write_xing", "0", "-id3v2_version", "0", "-f", "mp3", "-")
+                            .redirectError(ProcessBuilder.Redirect.DISCARD)));
+            byte[] mp3 = pipeline.get(1).getInputStream().readAllBytes();
+            return mp3.length == 0 ? SILENT_SECOND : mp3;
+        } catch (IOException e) {
+            System.err.println("Cannot speak, is espeak-ng installed? " + e.getMessage());
+            return SILENT_SECOND;
+        }
     }
 
     /** ffmpeg converts the song to the same kind of MP3 as the silence. */
@@ -316,7 +346,7 @@ public class NavidromeProxy {
         String type = response.headers().firstValue("content-type").orElse("");
         if (type.contains("json") || type.contains("xml")) {
             try {
-                answer = suggestions.addTo(answer, term, type.contains("xml"));
+                answer = suggestions.addTo(answer, term, type.contains("xml"), user(exchange, body));
             } catch (IOException e) {
                 System.err.println("Could not add slskd suggestions: " + e);
                 // Still return Navidrome's original response.
@@ -338,6 +368,11 @@ public class NavidromeProxy {
         }
     }
 
+    private static String user(HttpExchange exchange, byte[] body) {
+        Map<String, String> params = params(exchange.getRequestURI(), body);
+        return params.getOrDefault("u", params.getOrDefault("apiKey", ""));
+    }
+
     /** Parameters from the URL (GET) and from the body (POST). */
     private static Map<String, String> params(URI uri, byte[] body) {
         Map<String, String> result = new HashMap<>();
@@ -346,7 +381,7 @@ public class NavidromeProxy {
 
         for (String param : all.split("&")) {
             String[] pair = param.split("=", 2);
-            if (pair.length == 2 && (Set.of("query", "id", "f").contains(pair[0]) || pair[0].startsWith("song"))) {
+            if (pair.length == 2 && (Set.of("query", "id", "f", "u", "apiKey").contains(pair[0]) || pair[0].startsWith("song"))) {
                 result.put(
                         URLDecoder.decode(pair[0], StandardCharsets.UTF_8),
                         URLDecoder.decode(pair[1], StandardCharsets.UTF_8)
