@@ -25,6 +25,11 @@ public class Request {
             .connectTimeout(Duration.ofSeconds(10))
             .followRedirects(HttpClient.Redirect.NORMAL)
             .build();
+    /** For app requests: redirects are passed back to the app, not followed here. */
+    private final HttpClient forwarder = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(10))
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .build();
     private final String baseUrl;
     private final Map<String, String> defaultHeaders;
 
@@ -78,7 +83,7 @@ public class Request {
                         ? HttpRequest.BodyPublishers.noBody()
                         : HttpRequest.BodyPublishers.ofByteArray(body));
         headers.forEach((name, values) -> values.forEach(value -> out.header(name, value)));
-        return client.send(out.build(), HttpResponse.BodyHandlers.ofInputStream());
+        return forwarder.send(out.build(), HttpResponse.BodyHandlers.ofInputStream());
     }
 
     static String encode(String value) {
