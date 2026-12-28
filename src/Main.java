@@ -1,7 +1,10 @@
 import NavidromeProxy.NavidromeProxy;
 import NavidromeProxy.Request;
+import NavidromeProxy.TempSongs;
 
 import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Map;
 
 public class Main {
@@ -13,8 +16,20 @@ public class Main {
         int port = Integer.parseInt(env("PORT", "8080"));
 
         // One admin login serves both for searching the library and for scans
-        new NavidromeProxy(navidrome, navidrome, slskd).start(port);
+        new NavidromeProxy(navidrome, navidrome, slskd, tempSongs(navidrome)).start(port);
         System.out.println("Proxy listening on port " + port);
+    }
+
+    /** Off unless TEMP_SONG_HOURS is set; a dry run unless CLEANUP_DRY_RUN is "false". */
+    private static TempSongs tempSongs(Request navidrome) throws IOException {
+        double hours = Double.parseDouble(env("TEMP_SONG_HOURS", "0"));
+        if (hours <= 0) return TempSongs.disabled();
+        return new TempSongs(
+                Path.of(env("DOWNLOADS_DIR", "/downloads")),
+                Path.of(env("DATA_DIR", "/data")),
+                Duration.ofSeconds(Math.round(hours * 3600)),
+                !env("CLEANUP_DRY_RUN", "true").equalsIgnoreCase("false"),
+                navidrome);
     }
 
     private static String env(String name, String fallback) {

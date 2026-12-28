@@ -10,6 +10,8 @@ RUN javac -cp "lib/*" -sourcepath src -d out src/Main.java
 FROM eclipse-temurin:21-jre
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg espeak-ng && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
+# Holds the list of temporary songs
+RUN mkdir -p /data && chown 1000:1000 /data
 COPY --from=build --chmod=755 /app/lib/ lib/
 COPY --from=build /app/out/ out/
 USER 1000:1000

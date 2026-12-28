@@ -51,6 +51,38 @@ Copy the `navidrome-proxy` service (down below).
 
 Build like any other container `docker compose up -d --build`.
 
+## Temporary songs (optional)
+
+Songs you play but don't keep can be removed automatically.
+
+- **Kept for good:** songs you like, rate or add to a playlist.
+- **Removed:** other songs downloaded by the proxy, once they haven't been played for `TEMP_SONG_HOURS`.
+- **Never touched:** files the proxy didn't download itself, including anything downloaded before you turned this on.
+
+Add this to the `navidrome-proxy` service:
+
+    environment:
+        TEMP_SONG_HOURS: "24"
+        CLEANUP_DRY_RUN: "true"
+    volumes:
+        - /path/to/slskd/downloads:/downloads
+        - ./proxy-data:/data
+
+Both folders must be writable by user `1000`: run `mkdir -p proxy-data && sudo chown 1000:1000 proxy-data`,
+and run slskd with `user: "1000:1000"` (its existing files must be owned by that user too).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TEMP_SONG_HOURS` | off | Hours without being played before removal |
+| `CLEANUP_DRY_RUN` | `true` | Only log what would be deleted. Set to `false` to really delete |
+| `DOWNLOADS_DIR` | `/downloads` | slskd's download folder, as seen by the proxy |
+| `DATA_DIR` | `/data` | Where the list of temporary songs is kept |
+
+Start with the dry run and check the logs for `would delete`.
+
+**Limits:** Navidrome doesn't show the admin other users' likes, so use the proxy (not Navidrome's own port)
+when liking songs. Deleted songs can stay listed as missing in Navidrome.
+
 ## Good to know
 
 - Anyone with a Navidrome login on this proxy can trigger downloads.

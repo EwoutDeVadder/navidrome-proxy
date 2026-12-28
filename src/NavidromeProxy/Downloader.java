@@ -3,8 +3,10 @@ package NavidromeProxy;
 import com.fasterxml.jackson.databind.JsonNode;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -28,10 +30,42 @@ public class Downloader {
         return progress.getOrDefault(song, "Still looking for your song.");
     }
 
-    public Downloader(Request slskd, Request navidrome, Request navidromeAdmin) {
+    private final TempSongs tempSongs;
+
+    public Downloader(Request slskd, Request navidrome, Request navidromeAdmin,
+                      TempSongs tempSongs) {
+        this.tempSongs = tempSongs;
         this.slskd = slskd;
         this.navidrome = navidrome;
         this.navidromeAdmin = navidromeAdmin;
+        tempSongs.start(this::forget);
+    }
+
+    /** A deleted song has to be downloaded again next time. */
+    private void forget(TempSongs.Entry song) {
+        jobs.values().removeIf(job -> {
+            try {
+                return job.isDone() && job.get().equals(song.id());
+            } catch (ExecutionException e) {
+                return false;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        });
+        String transfers = "/api/v0/transfers/downloads/" + Request.encode(song.username());
+        try { // otherwise slskd still reports it as downloaded
+            JsonNode user = slskd.getJson(transfers, Map.of());
+            for (JsonNode directory : user.path("directories")) {
+                for (JsonNode file : directory.path("files")) {
+                    if (song.filename().equals(file.path("filename").asText())) cancel(transfers, file);
+                }
+            }
+        } catch (IOException e) {
+            System.err.println("Could not clear the slskd record: " + e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /** The Navidrome ID if this suggestion is already in the library, otherwise null. */
@@ -93,7 +127,9 @@ public class Downloader {
         progress.remove(song); // forget an earlier attempt
         String transfers = "/api/v0/transfers/downloads/" + Request.encode(song.username());
 
+        Set<Path> before = null; // only set if this call downloads the file
         if (!succeeded(findTransfer(transfers, song))) {
+            before = tempSongs.existing(song);
             slskd.postJson(transfers,
                     List.of(Map.of("filename", song.filename(), "size", song.size())));
             System.out.println("Queued from " + song.username() + ": " + song.filename());
@@ -106,6 +142,7 @@ public class Downloader {
             Thread.sleep(2000);
             String id = findSongId(song, attempt % 5 == 0);
             if (id != null) {
+                if (before != null) tempSongs.add(song, before, id);
                 System.out.println("In library: " + song.title() + " (" + id + ")");
                 return id;
             }
@@ -211,7 +248,7 @@ public class Downloader {
         return new Page(null, songs.size());
     }
 
-    private static JsonNode call(Request server, String method, Map<String, String> params)
+    static JsonNode call(Request server, String method, Map<String, String> params)
             throws IOException, InterruptedException {
         Map<String, String> query = new java.util.HashMap<>(params);
         query.putAll(Map.of("f", "json", "v", "1.16.1", "c", "slskd-proxy"));

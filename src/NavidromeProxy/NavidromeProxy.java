@@ -43,6 +43,7 @@ public class NavidromeProxy {
     private final Request navidrome;
     private final SongSuggestions suggestions;
     private final Downloader downloader;
+    private final TempSongs tempSongs;
 
     /**
      * @param navidrome      used for forwarding and for searching the library
@@ -50,9 +51,15 @@ public class NavidromeProxy {
      * @param slskd          the slskd API
      */
     public NavidromeProxy(Request navidrome, Request navidromeAdmin, Request slskd) {
+        this(navidrome, navidromeAdmin, slskd, TempSongs.disabled());
+    }
+
+    public NavidromeProxy(Request navidrome, Request navidromeAdmin, Request slskd,
+                          TempSongs tempSongs) {
+        this.tempSongs = tempSongs;
         this.navidrome = navidrome;
         this.suggestions = new SongSuggestions(slskd);
-        this.downloader = new Downloader(slskd, navidrome, navidromeAdmin);
+        this.downloader = new Downloader(slskd, navidrome, navidromeAdmin, tempSongs);
     }
 
     public void start(int port) throws IOException {
@@ -300,8 +307,21 @@ public class NavidromeProxy {
             body = replaceIds(form, download).getBytes(StandardCharsets.UTF_8);
         }
 
+        trackUse(exchange, target + "&" + new String(body, StandardCharsets.UTF_8));
+
         sendBack(exchange, navidrome.forward(exchange.getRequestMethod(), target,
                 forwardableHeaders(exchange.getRequestHeaders()), body));
+    }
+
+    /** Tells the cleanup what gets played and what the user wants to keep. */
+    private void trackUse(HttpExchange exchange, String request) throws IOException {
+        String path = exchange.getRequestURI().getPath();
+        if (path.matches("/rest/(star|setRating|createPlaylist|updatePlaylist)(\\.view)?")
+                || path.startsWith("/api/playlist") && exchange.getRequestMethod().equals("POST")) {
+            tempSongs.keep(request);
+        } else if (path.matches("/rest/(stream|download|scrobble|reportPlayback)(\\.view)?")) {
+            tempSongs.played(request);
+        }
     }
 
     private String replaceIds(String text, boolean download)
