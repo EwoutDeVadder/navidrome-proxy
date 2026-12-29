@@ -1,7 +1,7 @@
 package NavidromeProxy;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.nio.file.FileVisitResult;
@@ -30,15 +30,10 @@ import java.util.stream.Stream;
  */
 public class TempSongs {
     public record Entry(String path, long size, long modified, String username, String filename,
-                        String id, String albumId, String artistId, long lastPlayed, boolean keep) {
+                        String id, String albumId, String artistId, long lastPlayed) {
         Entry played() {
             return new Entry(path, size, modified, username, filename, id, albumId, artistId,
-                    System.currentTimeMillis(), keep);
-        }
-
-        Entry kept() {
-            return new Entry(path, size, modified, username, filename, id, albumId, artistId,
-                    lastPlayed, true);
+                    System.currentTimeMillis());
         }
 
         /** True if the request names this song, its album or its artist. */
@@ -76,8 +71,14 @@ public class TempSongs {
 
         Files.createDirectories(dataDir);
         if (Files.exists(list)) { // a damaged list stops the start-up instead of being overwritten
-            Request.JSON.readValue(list.toFile(), new TypeReference<List<Entry>>() {})
-                    .forEach(entry -> entries.put(entry.path(), entry));
+            for (JsonNode node : Request.JSON.readTree(list.toFile())) {
+                // Lists from an older version also held kept songs: those must not become deletable
+                if (node.path("keep").asBoolean()) continue;
+                ObjectNode fields = (ObjectNode) node;
+                fields.remove("keep");
+                Entry entry = Request.JSON.treeToValue(fields, Entry.class);
+                entries.put(entry.path(), entry);
+            }
         }
         save();
     }
@@ -138,7 +139,7 @@ public class TempSongs {
             entries.put(file.toString(), new Entry(file.toString(), Files.size(file),
                     Files.getLastModifiedTime(file).toMillis(), song.username(), song.filename(), id,
                     details.path("albumId").asText(), details.path("artistId").asText(),
-                    System.currentTimeMillis(), false));
+                    System.currentTimeMillis()));
             save();
         }
     }
@@ -151,16 +152,14 @@ public class TempSongs {
         save();
     }
 
-    /** The request likes, rates or adds something to a playlist: keep it for good. */
+    /** The request likes, rates or adds something to a playlist: take it off the list for good. */
     synchronized void keep(String request) throws IOException {
         if (list == null) return;
-        entries.replaceAll((path, entry) -> entry.namedIn(request) ? entry.kept() : entry);
-        save();
+        if (entries.values().removeIf(entry -> entry.namedIn(request))) save();
     }
 
     private boolean expired(Entry entry) {
-        return !entry.keep()
-                && System.currentTimeMillis() - entry.lastPlayed() > keepFor.toMillis();
+        return System.currentTimeMillis() - entry.lastPlayed() > keepFor.toMillis();
     }
 
     private void sweep() {
