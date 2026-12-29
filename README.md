@@ -4,7 +4,7 @@ A small proxy between your music app and [Navidrome](https://www.navidrome.org/)
 When you search, it adds matching songs from Soulseek (through [slskd](https://github.com/slskd/slskd)),
 marked `[SLSKD]`. Playing one downloads it into your library.
 
-    music app  ->  proxy :9985  ->  Navidrome :4533
+    music app  ->  proxy :8080  ->  Navidrome :4533
                         |
                         +-------->  slskd :5030
 
@@ -31,7 +31,7 @@ Copy the `navidrome-proxy` service (down below).
 | `SLSKD_API_KEY` | yes | | slskd API key, 16 to 255 characters                |
 | `NAVIDROME_URL` | no | `http://navidrome:4533` | Navidrome address, as seen from the proxy          |
 | `SLSKD_URL` | no | `http://slskd:5030` | slskd address, as seen from the proxy              |
-| `PORT` | no | `9985` | Port inside the container, configurable            |
+| `PORT` | no | `8080` | Port inside the container, configurable            |
 
 ## Docker Compose
 
@@ -41,8 +41,9 @@ Copy the `navidrome-proxy` service (down below).
             container_name: navidrome-proxy
             restart: unless-stopped
             ports:
-                - "9985:9985"
+                - "8080:8080"
             environment:
+                PORT: 8080
                 NAVIDROME_URL: http://navidrome:4533
                 NAVIDROME_USER: ${NAVIDROME_USER}
                 NAVIDROME_PASSWORD: ${NAVIDROME_PASSWORD}
